@@ -78,3 +78,20 @@ TIME_MIN_NET_USDT = 0.0
 # Выход по состоянию стенки (time-стратегия). Лимит убытка = stop_loss сигнала (DEMO_SL_PCT).
 TIME_WALL_MIN_KEEP_RATIO = 0.50  # стенка < 50% от своего пика -> WALL_WEAK (резкое падение: MAX_WALL_RAPID_DROP)
 TIME_WALL_BREAK_TICKS = 1        # цена за краем стенки на столько тиков -> WALL_BREAK
+
+# Momentum Breakout (independent paper strategy; uses existing aggTrade + depth feeds).
+MOMENTUM_ENABLED = True
+MOMENTUM_LEVEL_LOOKBACK_M5 = 20
+MOMENTUM_MIN_TOUCHES = 2
+MOMENTUM_LEVEL_TOLERANCE_PCT = 0.05
+MOMENTUM_BREAKOUT_BUFFER_PCT = 0.015
+MOMENTUM_VOLUME_MULTIPLIER = 2.0
+MOMENTUM_AGGRESSOR_RATIO = 0.65
+MOMENTUM_MAX_SPREAD_PCT = 0.08
+MOMENTUM_BOOK_IMBALANCE_MIN = 0.05
+MOMENTUM_TP_PCT = 0.18
+MOMENTUM_SL_PCT = 0.12
+MOMENTUM_MAX_HOLD_SEC = 60.0
+MOMENTUM_FADE_WINDOW_SEC = 10.0
+MOMENTUM_STATE_PATH = ROOT / "data" / "momentum_state.json"
+MOMENTUM_HISTORY_PATH = ROOT / "data" / "momentum_trades.json"
