@@ -4,7 +4,6 @@ from collections import defaultdict, deque
 from dataclasses import dataclass, asdict
 import json
 import logging
-import math
 import time
 import uuid
 from pathlib import Path
@@ -80,6 +79,11 @@ class MomentumBreakout:
         try:
             data = json.loads(Path(MOMENTUM_STATE_PATH).read_text(encoding="utf-8"))
             self.balance = float(data.get("balance", self.balance))
+            for symbol, raw in data.get("open_positions", {}).items():
+                try:
+                    self.positions[symbol] = MomentumPosition(**raw)
+                except (TypeError, ValueError):
+                    log.warning("Skipping invalid saved MomentumBreakout position for %s", symbol)
         except (OSError, ValueError, TypeError):
             pass
 
@@ -198,8 +202,9 @@ class MomentumBreakout:
         if side is None:
             return None
 
-        bucket = int(now // 60)
-        key = (symbol, side, bucket)
+        # One entry per level and direction until the process restarts; avoids
+        # re-entering the same breakout on every following minute.
+        key = (symbol, side, int(round(level * 100000)))
         if key in self.used_breakouts:
             return None
         self.used_breakouts.add(key)
