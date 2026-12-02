@@ -72,6 +72,9 @@ STATE_WRITE_SECONDS = 0.5
 # Independent time-exit strategy storage (same market feed, separate positions/history).
 TIME_STATE_PATH = ROOT / "data" / "demo_state_time.json"
 TIME_TRADES_HISTORY_PATH = ROOT / "data" / "trades_history_time.json"
-TIME_CHECK_INTERVAL_SEC = 0.1  # проверка чистого PnL каждую секунду
-TIME_MAX_HOLD_SEC = 180.0
+TIME_CHECK_INTERVAL_SEC = 1.0  # контрольная проверка: чистый PnL + стенка + реакция цены
+TIME_MAX_HOLD_SEC = 60.0        # принудительное закрытие убыточной позиции (подбирается тестами)
 TIME_MIN_NET_USDT = 0.0
+# Выход по состоянию стенки (time-стратегия). Лимит убытка = stop_loss сигнала (DEMO_SL_PCT).
+TIME_WALL_MIN_KEEP_RATIO = 0.50  # стенка < 50% от своего пика -> WALL_WEAK (резкое падение: MAX_WALL_RAPID_DROP)
+TIME_WALL_BREAK_TICKS = 1        # цена за краем стенки на столько тиков -> WALL_BREAK

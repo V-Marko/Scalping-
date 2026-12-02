@@ -1,5 +1,5 @@
 from __future__ import annotations
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 import json
 import os
 import time
@@ -9,6 +9,8 @@ from config import (
     DEMO_START_BALANCE_USDT, DEMO_MARGIN_USDT, DEMO_LEVERAGE,
     TAKER_FEE_RATE, SLIPPAGE_TICKS_PER_SIDE, TRADES_HISTORY_PATH, STATE_PATH,
     TIME_CHECK_INTERVAL_SEC, TIME_MAX_HOLD_SEC, TIME_MIN_NET_USDT,
+    TIME_WALL_MIN_KEEP_RATIO, TIME_WALL_BREAK_TICKS,
+    MAX_WALL_RAPID_DROP, MIN_WALL_REPLENISH_RATIO,
 )
 from core.models import Signal
 
@@ -37,6 +39,18 @@ class DemoPosition:
     expected_net_profit: float
     wall_distance: float
     wall_distance_pct: float
+    # --- контекст стенки для выхода по состоянию стакана (time-стратегия) ---
+    entry_reason: str = ""            # почему вошли (текст сигнала)
+    wall_side: str = ""               # BID / ASK
+    wall_low: float = 0.0             # границы зоны стенки (обновляются каждое обновление стакана)
+    wall_high: float = 0.0
+    wall_center: float = 0.0
+    wall_notional: float = 0.0        # текущий объём стенки, USDT
+    wall_prev_notional: float = 0.0   # объём на предыдущем обновлении (для резкого падения)
+    wall_replenish_ratio: float = 0.0
+    wall_alive: bool = True           # False после события DISAPPEARED
+    last_check_price: float = 0.0     # цена на прошлой контрольной проверке
+    decision_log: list = field(default_factory=list)  # журнал решений по позиции
 
 
 class DemoTrader:
@@ -57,7 +71,7 @@ class DemoTrader:
         self._last_time_check: dict[str, int] = {}
         self._tick_sizes: dict[str, float] = {}   # последний известный тик по монете (для NET в snapshot)
 
-    def open_from_signal(self, signal: Signal):
+    def open_from_signal(self, signal: Signal, wall=None):
         if signal.symbol in self.positions:
             return False
         notional = DEMO_MARGIN_USDT * DEMO_LEVERAGE
@@ -82,7 +96,21 @@ class DemoTrader:
             expected_net_profit=signal.expected_net_profit,
             wall_distance=signal.wall_distance,
             wall_distance_pct=signal.wall_distance_pct,
+            entry_reason=signal.reason,
+            wall_side="BID" if signal.side == "LONG" else "ASK",
+            last_check_price=signal.entry_price,
         )
+        new_pos = self.positions[signal.symbol]
+        if wall is not None:
+            new_pos.wall_side = wall.side
+            new_pos.wall_low, new_pos.wall_high = wall.low_price, wall.high_price
+            new_pos.wall_center = wall.center_price
+            new_pos.wall_notional = new_pos.wall_prev_notional = wall.notional
+            new_pos.wall_replenish_ratio = wall.replenish_ratio
+        new_pos.decision_log.append({
+            "t": 0.0, "decision": "OPEN", "price": signal.entry_price,
+            "note": f"Вход {signal.side}: {signal.reason}",
+        })
         self.last_events.append(
             f"DEMO OPEN {signal.side} {signal.symbol} @ {signal.entry_price:g} | "
             f"TP {signal.take_profit:g} | SL {signal.stop_loss:g} | spread {signal.spread_pct:.5f}% | expected net {signal.expected_net_profit:+.6f} USDT"
@@ -103,6 +131,13 @@ class DemoTrader:
             pos.wall_lifetime = max(pos.wall_lifetime, wall.lifetime)
             pos.wall_absorption_notional = wall.absorption_notional
             pos.wall_absorption_qty = wall.absorption_qty
+            # состояние стенки «прямо сейчас» — по нему принимается решение о досрочном выходе
+            pos.wall_prev_notional = pos.wall_notional or wall.notional
+            pos.wall_notional = wall.notional
+            pos.wall_side = wall.side
+            pos.wall_low, pos.wall_high, pos.wall_center = wall.low_price, wall.high_price, wall.center_price
+            pos.wall_replenish_ratio = wall.replenish_ratio
+            pos.wall_alive = True
             return
         for event_name, wall, _ in events or []:
             if event_name == "DISAPPEARED" and wall.wall_id == pos.wall_id:
@@ -110,6 +145,97 @@ class DemoTrader:
                 pos.wall_lifetime = max(pos.wall_lifetime, wall.lifetime)
                 pos.wall_absorption_notional = wall.absorption_notional
                 pos.wall_absorption_qty = wall.absorption_qty
+                pos.wall_alive = False
+
+    # ------------------------------------------------------------------
+    # Состояние стенки / реакция цены (для time-стратегии и для объяснений в истории)
+    # ------------------------------------------------------------------
+    def _wall_text(self, pos: DemoPosition) -> str:
+        if not pos.wall_alive:
+            return (f"стенка {pos.wall_side} исчезла из стакана "
+                    f"(пик была ${pos.wall_peak_notional:,.0f})")
+        peak = max(pos.wall_peak_notional, pos.wall_notional, 1.0)
+        return (f"стенка {pos.wall_side} ${pos.wall_notional:,.0f} "
+                f"({pos.wall_notional / peak:.0%} от пика ${peak:,.0f}), "
+                f"пополнение {pos.wall_replenish_ratio:.1%}")
+
+    def _price_reacting(self, pos: DemoPosition, price: float) -> bool:
+        """Цена идёт в сторону позиции относительно прошлой контрольной проверки."""
+        ref = pos.last_check_price or pos.entry
+        return price > ref if pos.side == "LONG" else price < ref
+
+    def _wall_broken(self, pos: DemoPosition, price: float, tick_size: float) -> bool:
+        """Цена ушла за дальний край стенки: LONG - ниже bid-зоны, SHORT - выше ask-зоны."""
+        if pos.wall_low <= 0 or pos.wall_high <= 0:
+            return False
+        buf = tick_size * TIME_WALL_BREAK_TICKS
+        if pos.side == "LONG":
+            return price <= pos.wall_low - buf
+        return price >= pos.wall_high + buf
+
+    @staticmethod
+    def _loss_limit_hit(pos: DemoPosition, price: float) -> bool:
+        if pos.stop_loss <= 0:
+            return False
+        return price <= pos.stop_loss if pos.side == "LONG" else price >= pos.stop_loss
+
+    def _wall_weakness(self, pos: DemoPosition) -> str | None:
+        """Возвращает причину, если стенка исчезла или сильно уменьшилась, иначе None."""
+        if not pos.wall_alive:
+            return "WALL_GONE"
+        peak = max(pos.wall_peak_notional, pos.wall_notional, 1.0)
+        if pos.wall_notional < peak * TIME_WALL_MIN_KEEP_RATIO:
+            return "WALL_WEAK"
+        prev = pos.wall_prev_notional
+        if prev > 0 and (prev - pos.wall_notional) / prev > MAX_WALL_RAPID_DROP:
+            return "WALL_WEAK"
+        return None
+
+    def check_wall_exit(self, symbol: str, price: float, tick_size: float = 0.0):
+        """
+        Вызывается на каждом обновлении стакана (только time-стратегия).
+        Выходит досрочно, если стенка исчезла / сильно уменьшилась или цена пробила её.
+        """
+        if not self.time_exit:
+            return
+        pos = self.positions.get(symbol)
+        if not pos or price <= 0:
+            return
+        weak = self._wall_weakness(pos)
+        if weak == "WALL_GONE":
+            self._close_position(symbol, price, tick_size, weak, self._explain_exit(pos, price, tick_size, weak))
+        elif weak == "WALL_WEAK":
+            self._close_position(symbol, price, tick_size, weak, self._explain_exit(pos, price, tick_size, weak))
+        elif self._wall_broken(pos, price, tick_size):
+            self._close_position(symbol, price, tick_size, "WALL_BREAK",
+                                 self._explain_exit(pos, price, tick_size, "WALL_BREAK"))
+
+    def _explain_exit(self, pos: DemoPosition, price: float, tick_size: float, reason: str) -> str:
+        """Человекочитаемое объяснение: почему позиция закрыта именно сейчас."""
+        net, _ = self._net_if_closed(pos, price, tick_size)
+        elapsed = time.time() - pos.opened_at
+        tail = f"Чистый PnL на момент выхода {net:+.4f} USDT, удержание {elapsed:.1f}с."
+        wall = self._wall_text(pos)
+        if reason == "WALL_GONE":
+            return (f"Стенка, на которой строился вход, исчезла из стакана ({wall}). "
+                    f"Основание сделки пропало — выходим досрочно, не ждём {self.time_max_hold:g}с. {tail}")
+        if reason == "WALL_WEAK":
+            peak = max(pos.wall_peak_notional, pos.wall_notional, 1.0)
+            prev = pos.wall_prev_notional
+            drop = (prev - pos.wall_notional) / prev if prev > 0 else 0.0
+            return (f"Стенка сильно уменьшилась: сейчас ${pos.wall_notional:,.0f} = "
+                    f"{pos.wall_notional / peak:.0%} от пика (порог {TIME_WALL_MIN_KEEP_RATIO:.0%}), "
+                    f"падение за последнее обновление {drop:.0%} (порог {MAX_WALL_RAPID_DROP:.0%}). "
+                    f"Защита ослабла — закрываем. {tail}")
+        if reason == "WALL_BREAK":
+            edge = pos.wall_low if pos.side == "LONG" else pos.wall_high
+            way = "ниже" if pos.side == "LONG" else "выше"
+            return (f"Цена {price:g} пробила стенку: она ушла {way} края зоны {edge:g}. "
+                    f"Стенка не удержала цену — закрываем, не дожидаясь TIME_STOP. {tail}")
+        if reason == "LOSS_LIMIT":
+            return (f"Цена {price:g} достигла лимита убытка {pos.stop_loss:g} — немедленный выход. "
+                    f"Состояние: {wall}. {tail}")
+        return tail
 
     def _net_if_closed(self, pos: DemoPosition, price: float, tick_size: float = 0.0) -> tuple[float, float]:
         """Estimate net PnL after entry/exit fees and adverse exit slippage."""
@@ -132,7 +258,17 @@ class DemoTrader:
         exit_price = (pos.entry * pos.quantity - pos.entry_fee) / (pos.quantity * (1 + f))
         return exit_price - slip
 
-    def _close_position(self, symbol: str, price: float, tick_size: float, reason: str):
+    def _default_explanation(self, pos: DemoPosition, reason: str, price: float, net: float) -> str:
+        if reason == "TP":
+            return (f"Цена {price:g} достигла тейк-профита {pos.take_profit:g} — прибыль зафиксирована. "
+                    f"Чистый PnL {net:+.4f} USDT.")
+        if reason == "SL":
+            return (f"Цена {price:g} достигла стоп-лосса {pos.stop_loss:g} — убыток ограничен. "
+                    f"Чистый PnL {net:+.4f} USDT. Состояние: {self._wall_text(pos)}.")
+        return f"Закрыто по причине {reason}, чистый PnL {net:+.4f} USDT."
+
+    def _close_position(self, symbol: str, price: float, tick_size: float, reason: str,
+                        explanation: str = ""):
         pos = self.positions.get(symbol)
         if not pos or price <= 0:
             return
@@ -142,6 +278,12 @@ class DemoTrader:
         self.balance += gross - exit_fee
         closed_at = time.time()
         holding_seconds = max(0.0, closed_at - pos.opened_at)
+        if not explanation:
+            explanation = self._default_explanation(pos, reason, price, net)
+        pos.decision_log.append({
+            "t": round(holding_seconds, 1), "decision": reason, "price": price,
+            "net": round(net, 6), "wall": self._wall_text(pos), "note": explanation,
+        })
         trade = {
             "symbol": symbol, "side": pos.side, "entry": pos.entry,
             "exit": exit_price, "result": reason, "gross": gross,
@@ -162,6 +304,13 @@ class DemoTrader:
             "expected_net_profit": pos.expected_net_profit,
             "wall_distance": pos.wall_distance,
             "wall_distance_pct": pos.wall_distance_pct,
+            # --- почему вошли / почему закрылись ---
+            "entry_explanation": pos.entry_reason,
+            "close_explanation": explanation,
+            "wall_state_at_close": self._wall_text(pos),
+            "wall_notional_at_close": pos.wall_notional,
+            "wall_alive_at_close": pos.wall_alive,
+            "decision_log": pos.decision_log,
         }
         self.closed_trades.append(trade)
         self._save_trade_history()
@@ -173,10 +322,19 @@ class DemoTrader:
         self._log_event(reason, message)
 
     def on_price(self, symbol: str, price: float, tick_size: float = 0.0):
-        """Regular TP/SL exits for the standard strategy."""
+        """Regular TP/SL exits for the standard strategy; loss-limit / wall-break for the timed one."""
         self._tick_sizes[symbol] = tick_size
         pos = self.positions.get(symbol)
-        if not pos or price <= 0 or self.time_exit:
+        if not pos or price <= 0:
+            return
+        if self.time_exit:
+            # Мгновенные выходы time-стратегии: не ждём контрольной проверки.
+            if self._loss_limit_hit(pos, price):
+                self._close_position(symbol, price, tick_size, "LOSS_LIMIT",
+                                     self._explain_exit(pos, price, tick_size, "LOSS_LIMIT"))
+            elif self._wall_broken(pos, price, tick_size):
+                self._close_position(symbol, price, tick_size, "WALL_BREAK",
+                                     self._explain_exit(pos, price, tick_size, "WALL_BREAK"))
             return
         hit = None
         if pos.side == "LONG":
@@ -194,8 +352,13 @@ class DemoTrader:
 
     def check_time_exits(self, prices: dict[str, float], tick_sizes: dict[str, float] | None = None):
         """
-        Timed strategy: check at 15/30/45 seconds. Close when net PnL > 0.
-        If still not positive at 60 seconds, close regardless of result.
+        Контрольные проверки time-стратегии (каждые TIME_CHECK_INTERVAL_SEC секунд):
+          * чистый PnL > порога                      -> TIME_TP (фиксируем прибыль);
+          * прошло TIME_MAX_HOLD_SEC и всё ещё <= 0  -> TIME_STOP (принудительно);
+          * иначе держим и пишем в decision_log, выполнены ли условия удержания:
+            стенка сохраняется + объём пополняется + цена реагирует в нужную сторону.
+        Мгновенные выходы (лимит убытка, пробой/исчезновение стенки) обрабатываются отдельно:
+        on_price() и check_wall_exit().
         """
         if not self.time_exit:
             return
@@ -210,12 +373,43 @@ class DemoTrader:
             price = prices.get(symbol) or pos.entry
             if price <= 0:
                 continue
-            net, _ = self._net_if_closed(pos, price, tick_sizes.get(symbol, 0.0))
+            tick = tick_sizes.get(symbol, self._tick_sizes.get(symbol, 0.0))
+            net, _ = self._net_if_closed(pos, price, tick)
+            wall_txt = self._wall_text(pos)
+            reacting = self._price_reacting(pos, price)
+            react_txt = "цена идёт в нужную сторону" if reacting else "цена не реагирует в нужную сторону"
+
             if net > self.time_min_net:
-                self._close_position(symbol, price, tick_sizes.get(symbol, 0.0), "TIME_TP")
+                self._close_position(
+                    symbol, price, tick, "TIME_TP",
+                    f"Проверка на {elapsed:.0f}с: чистый PnL {net:+.4f} USDT > {self.time_min_net:+.4f} "
+                    f"(после комиссий и проскальзывания) — фиксируем прибыль. "
+                    f"Стенка: {wall_txt}; {react_txt}.")
             elif elapsed >= self.time_max_hold:
-                self._close_position(symbol, price, tick_sizes.get(symbol, 0.0), "TIME_STOP")
+                self._close_position(
+                    symbol, price, tick, "TIME_STOP",
+                    f"Прошло {elapsed:.0f}с (лимит {self.time_max_hold:g}с), а чистый PnL всё ещё "
+                    f"{net:+.4f} USDT ≤ {self.time_min_net:+.4f} — принудительное закрытие. "
+                    f"Стенка: {wall_txt}; {react_txt}. Стенка не пробита и не исчезла, "
+                    f"но цена не дала достаточного движения, чтобы покрыть комиссии.")
             else:
+                replenished = pos.wall_replenish_ratio >= MIN_WALL_REPLENISH_RATIO
+                missing = []
+                if not replenished:
+                    missing.append("объём стенки не пополняется")
+                if not reacting:
+                    missing.append("цена не реагирует в нужную сторону")
+                note = (f"Чистый PnL {net:+.4f} USDT ≤ {self.time_min_net:+.4f}, фиксировать рано. "
+                        f"Стенка: {wall_txt}; {react_txt}. ")
+                note += ("Стенка сохраняется, объём пополняется, цена реагирует — продолжаем удерживать."
+                         if not missing else
+                         "Продолжаем удерживать, но слабое место: " + ", ".join(missing)
+                         + f". Если ничего не изменится — закрытие на {self.time_max_hold:g}с.")
+                pos.decision_log.append({
+                    "t": round(elapsed, 1), "decision": "HOLD", "price": price,
+                    "net": round(net, 6), "wall": wall_txt, "note": note,
+                })
+                pos.last_check_price = price
                 self._last_time_check[symbol] = check_index
 
     def _load_trade_history(self) -> list[dict]:
@@ -276,6 +470,7 @@ class DemoTrader:
             tick = self._tick_sizes.get(sym, 0.0)
             d["net"], _ = self._net_if_closed(pos, price, tick)  # то, по чему бот решает выходить
             d["breakeven"] = self._breakeven_price(pos, tick)    # цена, с которой net станет > 0
+            d["wall_status"] = self._wall_text(pos)
             positions.append(d)
         return {
             "ts": time.time(),

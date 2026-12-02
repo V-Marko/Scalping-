@@ -38,6 +38,10 @@ def pnl_color(v: float, text: str) -> str:
     return color(text, GREEN if v > 0 else RED if v < 0 else RESET)
 
 
+def pnl_color_code(v: float) -> str:
+    return GREEN if v > 0 else RED if v < 0 else RESET
+
+
 def fmt_dur(sec: float) -> str:
     sec = int(sec)
     return f"{sec // 60}m{sec % 60:02d}s" if sec >= 60 else f"{sec}s"
@@ -112,6 +116,9 @@ def render(st: dict):
                   + pnl_color(up, "%+11.4f" % up) + pnl_color(pct, "%+7.3f%%" % pct)
                   + f"{fmt_dur(time.time() - p['opened_at']):>8}"
                   + pnl_color(net, "%+11.4f" % net) + be_txt)
+        for p in sorted(st["positions"], key=lambda x: x["opened_at"]):
+            if p.get("wall_status"):
+                print(f"   {p['symbol']}: {p['wall_status']}")
         print(color(" uPnL = грязный результат (без комиссий). NET = uPnL - комиссия входа - комиссия выхода - проскальзывание."
                     "\n Бот выходит, когда NET > 0, т.е. когда PRICE дойдёт до EXIT AT (LONG: выше, SHORT: ниже).", DIM if 'DIM' in globals() else ""))
     else:
@@ -122,7 +129,7 @@ def render(st: dict):
     print(color(f"\n ВСЕ ЗАКРЫТЫЕ СДЕЛКИ ({len(trades)} всего)", BOLD))
     if trades:
         wins = sum(1 for t in st["closed_trades"] if t["net"] > 0)
-        print(f" {'TIME':<10}{'SYMBOL':<12}{'SIDE':<6}{'ENTRY':>11}{'EXIT':>11}{'RES':<9}{'HELD':>8}{'WALL':>10}{'MAX':>10}{'LIFE':>7}{'ABS':>8}{'SPR%':>8}{'DIST':>8}{'FEES':>8}{'SLIP':>8}{'EXP.NET':>10}{'NET':>10}")
+        print(f" {'TIME':<10}{'SYMBOL':<12}{'SIDE':<6}{'ENTRY':>11}{'EXIT':>11}{'RES':<12}{'HELD':>8}{'WALL':>10}{'MAX':>10}{'LIFE':>7}{'ABS':>8}{'SPR%':>8}{'DIST':>8}{'FEES':>8}{'SLIP':>8}{'EXP.NET':>10}{'NET':>10}")
         for t in trades:
             wall = t.get('wall_initial_notional', 0.0)
             peak = t.get('wall_peak_notional', wall)
@@ -137,12 +144,19 @@ def render(st: dict):
             reason = t.get('close_reason', t.get('result', ''))
             held = t.get('holding_seconds', t.get('closed_at', 0) - t.get('opened_at', 0))
             print(f" {datetime.fromtimestamp(t['closed_at']):%H:%M:%S}  {t['symbol']:<12}{t['side']:<6}"
-                  f"{t['entry']:>11.8g}{exit_price:>11.8g}{reason:<9}{held:>7.2f}s"
+                  f"{t['entry']:>11.8g}{exit_price:>11.8g}{reason:<12}{held:>7.2f}s"
                   f"${wall/1000:>8.1f}k${peak/1000:>8.1f}k{fmt_dur(life):>7}{absn/1000:>7.1f}k"
                   f"{spr_pct:>8.5f}{dist:>7.3f}%{fees:>8.4f}{slip:>8.4f}{exp_net:>+10.4f}"
                   + pnl_color(t["net"], "%+10.4f" % t["net"]))
         print(" WALL=стенка при входе | MAX=максимальный размер | LIFE=жизнь стенки | ABS=поглощённый объём")
         print(" SPR%=Bid/Ask spread при входе | DIST=дистанция до стенки | FEES/SLIP=ожидаемые расходы | EXP.NET=ожидаемая чистая прибыль")
+        print(color("\n ПОЧЕМУ ЗАКРЫЛИСЬ (последние 8)", BOLD))
+        for t in trades[:8]:
+            why = t.get("close_explanation") or "(нет объяснения — сделка из старой версии)"
+            print(f" {datetime.fromtimestamp(t['closed_at']):%H:%M:%S}  {t['symbol']:<12}"
+                  + color(f"{t.get('close_reason', t.get('result', '')):<12}", pnl_color_code(t["net"])))
+            print(f"    вход:  {t.get('entry_explanation', '') or '-'}"[:W + 40])
+            print(f"    выход: {why}"[:W + 200])
         print(f" Winrate (последние {len(st['closed_trades'])}): {wins / len(st['closed_trades']):.0%}")
     else:
         print(" Пока нет закрытых сделок.")
@@ -153,7 +167,7 @@ def render(st: dict):
     if not events:
         print(" Пока ничего не происходило.")
     for e in events:
-        c = CYAN if e["kind"] == "OPEN" else GREEN if e["kind"] == "TP" else RED
+        c = CYAN if e["kind"] == "OPEN" else GREEN if e["kind"] in ("TP", "TIME_TP") else RED
         print(f" {datetime.fromtimestamp(e['ts']):%H:%M:%S}  {color(e['text'], c)}")
     print("\n Ctrl+C — выход (бот в первом терминале продолжит работать)")
 

@@ -77,6 +77,9 @@ async def run():
                              event_name, symbol, wall.side, wall.center_price, f"{wall.notional:,.0f}")
 
             trader.update_wall_context(symbol, active_walls, events)
+            time_trader.update_wall_context(symbol, active_walls, events)
+            # Досрочный выход time-стратегии: стенка исчезла/ослабла или цена её пробила.
+            time_trader.check_wall_exit(symbol, state.mid_price(), instrument.tick_size)
             signals = engine.evaluate(state, instrument, active_walls, now)
             for item in signals:
                 wall_for_signal = next((w for w in active_walls if w.wall_id == item.wall_id), None)
@@ -85,8 +88,8 @@ async def run():
                 if wall_for_signal is not None:
                     item.wall_distance = abs(item.entry_price - wall_for_signal.center_price)
                     item.wall_distance_pct = (item.wall_distance / item.entry_price * 100.0) if item.entry_price > 0 else 0.0
-                opened_standard = trader.open_from_signal(item)
-                opened_timed = time_trader.open_from_signal(item)
+                opened_standard = trader.open_from_signal(item, wall_for_signal)
+                opened_timed = time_trader.open_from_signal(item, wall_for_signal)
                 if opened_standard or opened_timed:
                     await db.save_signal(item)
                     log.warning("DEMO SIGNAL | %s %s | entry=%g | standard=%s timed=%s | %s",
