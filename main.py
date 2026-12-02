@@ -16,6 +16,7 @@ from strategy.wall_tracker import WallTracker
 from strategy.signal_engine import SignalEngine
 from strategy.risk_manager import RiskManager
 from strategy.demo_trader import DemoTrader
+from strategy.momentum_breakout import MomentumBreakout
 from analytics.dashboard import Dashboard
 from storage.database import Database
 
@@ -43,6 +44,7 @@ async def run():
         history_path=TIME_TRADES_HISTORY_PATH,
         state_path=TIME_STATE_PATH,
     )
+    momentum = MomentumBreakout()
     dashboard = Dashboard(SYMBOLS, trader)
     stop_event = asyncio.Event()
     last_mid_by_symbol = {}
@@ -80,6 +82,11 @@ async def run():
             time_trader.update_wall_context(symbol, active_walls, events)
             # Досрочный выход time-стратегии: стенка исчезла/ослабла или цена её пробила.
             time_trader.check_wall_exit(symbol, state.mid_price(), instrument.tick_size)
+            # Independent Momentum Breakout: M5 levels + trade flow + depth confirmation.
+            momentum_signal = momentum.evaluate(state, instrument, now)
+            if momentum_signal:
+                momentum.open_signal(momentum_signal)
+
             signals = engine.evaluate(state, instrument, active_walls, now)
             for item in signals:
                 wall_for_signal = next((w for w in active_walls if w.wall_id == item.wall_id), None)
@@ -102,6 +109,7 @@ async def run():
             last_mid_by_symbol[symbol] = state.mid_price()
 
         async def on_trade(trade):
+            momentum.on_trade(trade)
             tracker.apply_trade(trade)
             engine.on_price(
                 trade.symbol,
@@ -114,6 +122,7 @@ async def run():
             last_mid_by_symbol[trade.symbol] = trade.price
             trader.on_price(trade.symbol, trade.price, tick)
             time_trader.on_price(trade.symbol, trade.price, tick)
+            momentum.on_price(trade.symbol, trade.price, tick, trade.timestamp_ms / 1000.0)
 
         market.on_book = on_book
         market.on_trade = on_trade
